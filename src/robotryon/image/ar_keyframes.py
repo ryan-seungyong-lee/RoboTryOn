@@ -9,6 +9,9 @@ Human keyframes are translated in temporal order. Keyframe t_j is conditioned on
   user (it selects the embodiment); for every later keyframe, the DENOISED LATENT TOKENS of the
   previous keyframe, reused directly as reference tokens (no decode / re-encode).
 
+``reference_mode: robot`` turns the chain off: every keyframe uses the robot-only reference
+image (no previous keyframe), so keyframes are translated independently.
+
 ``ref_skeleton: true`` replaces latent reuse by a pixel-space reference: the previous keyframe is
 decoded, the current keyframe's skeleton is painted on it, and the result is re-encoded (the first
 keyframe's reference image is painted the same way).
@@ -49,6 +52,11 @@ class KeyframeTranslator:
         self.reader = FrameReader()
         self.dilate = MaskAug.from_config(cfg.masks).infer_dilate()
         self.ref_skeleton = bool(cfg.get("ref_skeleton", False))
+        self.reference_mode = cfg.get("reference_mode", "autoregressive")
+        if self.reference_mode not in ("autoregressive", "robot"):
+            raise ValueError(f"reference_mode must be autoregressive or robot, got {self.reference_mode!r}")
+        self.timing: dict = {"prompt_encode": 0.0, "condition": 0.0, "denoise": [], "decode": 0.0}
+        self._ref_cache: dict = {}
         self._prompts: dict[str, tuple] = {}
 
     def prompt_fn(self, ep: Episode, episode_dir: Path):
@@ -86,6 +94,14 @@ class KeyframeTranslator:
 
     def reference(self, view: str, prev: dict, references: dict, skel: np.ndarray) -> torch.Tensor:
         """Reference tokens of one view for the current keyframe."""
+        if self.reference_mode == "robot":
+            prev = {}                                      # no chain: always the robot-only image
+            if not self.ref_skeleton:                      # the same tokens for every keyframe
+                if view not in self._ref_cache:
+                    H, W = skel.shape[:2]
+                    img = np.asarray(Image.fromarray(references[view]).resize((W, H), Image.LANCZOS))
+                    self._ref_cache[view] = pack(self.codec.encode(img))
+                return self._ref_cache[view]
         if view in prev and not self.ref_skeleton:
             return prev[view].tokens                       # latent reuse
         if view in prev:
@@ -109,7 +125,11 @@ class KeyframeTranslator:
         neg, neg_ids = self.encode_prompt("") if float(c.guidance_scale) > 1.0 else (None, None)
         prev: dict[str, TranslatedKeyframe] = {}
         out: dict[str, dict] = {v: {} for v in views}
+        import time
+        sync = torch.cuda.synchronize if torch.cuda.is_available() else (lambda: None)
         for t in keyframes:
+            sync()
+            t0 = time.perf_counter()
             conds, frames = [], []
             for v in views:
                 _, cond, mask, skel = conditions(v, t)
@@ -117,14 +137,26 @@ class KeyframeTranslator:
                 conds.append(ViewCondition(self.codec.encode(cond), mask_t,
                                            self.reference(v, prev, references, skel)))
                 frames.append((cond, mask))
+            sync()
+            t1 = time.perf_counter()
             pos, pos_ids = self.encode_prompt(prompt_at(t))
+            sync()
+            t2 = time.perf_counter()
             gen = torch.Generator(device=self.device).manual_seed(int(c.seed) + int(t))
             tokens = denoise(self.pipe.transformer, self.pipe.scheduler, conds, pos, pos_ids, neg, neg_ids,
                              steps=int(c.steps), guidance_scale=float(c.guidance_scale), generator=gen)
+            sync()
+            t3 = time.perf_counter()
             for v, tok, (cond, mask) in zip(views, tokens, frames):
                 H, W = mask.shape
                 img = self.codec.decode_tokens(tok, H // 16, W // 16)
                 out[v][t] = prev[v] = TranslatedKeyframe(img, cond, mask, tok)
+            sync()
+            t4 = time.perf_counter()
+            self.timing["condition"] += t1 - t0
+            self.timing["prompt_encode"] += t2 - t1
+            self.timing["denoise"].append(round(t3 - t2, 2))
+            self.timing["decode"] += t4 - t3
         return out
 
     def translate_episode(self, episode_dir: str | Path, references: dict[str, np.ndarray],
@@ -155,7 +187,7 @@ class KeyframeTranslator:
                     Image.fromarray(k.mask * 255).save(out / f"mask_{v}_{t:06d}.png")
         (out / "keyframes.json").write_text(json.dumps({
             "indices": keyframes, "views": ep.views, "joint_stereo": stereo, "prompts": prompts,
-            "ref_skeleton": self.ref_skeleton, "steps": int(c.steps),
+            "reference_mode": self.reference_mode, "ref_skeleton": self.ref_skeleton, "steps": int(c.steps),
             "guidance_scale": float(c.guidance_scale),
             "seed": int(c.seed)}, indent=1))
         return out

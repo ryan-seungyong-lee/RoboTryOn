@@ -13,6 +13,9 @@ Stages (each is also a standalone script):
    the robot's camera model (``skeleton/human_skeleton.py``).
 5. ``mask_<view>.mp4`` (SAM3 human arm + hand) and, with ``--object_prompt``,
    ``object_mask_<view>.mp4`` (``masks/``). ``--skip_masks`` leaves both out.
+   ``--mask_frames keyframes`` (default ``mask_frames`` in the config) segments only the keyframes
+   (and frame 0), each frame on its own, and leaves the other frames of the mask videos empty: only
+   the image model reads masks, and only at keyframes. ``all`` tracks the whole video.
 6. ``meta.json``.
 
 Files written (T = frames after resampling, H x W = video size):
@@ -106,18 +109,46 @@ def match_fps(path: Path, fps: float) -> dict:
     return z
 
 
-def make_masks(views, out: Path, cfg, object_prompts) -> None:
+def make_masks(views, out: Path, cfg, object_prompts, frames=None) -> None:
+    """SAM3 masks for every view: the whole video (``frames=None``) or only ``frames``."""
     from preprocessing.masks.sam3_video import Sam3Video, segment_to_video
     sam = Sam3Video()
     try:
         for v in views:
             video = str(out / f"video_{v}.mp4")
-            segment_to_video(video, str(out / f"mask_{v}.mp4"), cfg.human, sam=sam)
+            jobs = [(out / f"mask_{v}.mp4", cfg.human, None)]
             if object_prompts:
-                segment_to_video(video, str(out / f"object_mask_{v}.mp4"), cfg.object,
-                                 prompts=object_prompts, sam=sam)
+                jobs.append((out / f"object_mask_{v}.mp4", cfg.object, object_prompts))
+            for dst, sec, prompts in jobs:
+                if frames is None:
+                    segment_to_video(video, str(dst), sec, prompts=prompts, sam=sam)
+                else:
+                    segment_frames(video, dst, sec, frames, prompts, sam)
     finally:
         sam.shutdown()
+
+
+def segment_frames(video: str, dst: Path, sec, frames, prompts, sam) -> None:
+    """Segment the given frames one by one (each as a one-frame clip, text prompts on that frame)
+    and write a full-length mask video that is empty on every other frame."""
+    from preprocessing.episode_io import iter_frames, video_info, write_video
+    fps, W, H, n = video_info(video)
+    want = sorted({int(f) for f in frames if 0 <= int(f) < n})
+    mask = np.zeros((n, H, W), bool)
+    sam.configure(sec.get("score_threshold"), sec.get("new_det_thresh"))
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        for t, img in enumerate(iter_frames(video)):
+            if t > want[-1]:
+                break
+            if t not in want:
+                continue
+            one = Path(tmp) / f"f{t:06d}.mp4"
+            write_video(one, img[None], fps)
+            m, hits = sam.segment(str(one), 1, (W, H), prompts=list(prompts or sec.get("prompts", [])),
+                                  anchor_frames=(0,), union=bool(sec.get("union", False)))
+            mask[t] = m[0]
+    write_video(dst, mask, fps, gray=True)
+    print(f"{dst}: {len(want)} frames segmented {want} coverage={mask[want].mean():.4f}")
 
 
 def main():
@@ -132,7 +163,15 @@ def main():
     p.add_argument("--hawor_python", default=sys.executable, help="python of HaWoR's env")
     p.add_argument("--object_prompt", action="append", default=[])
     p.add_argument("--skip_masks", action="store_true")
+    p.add_argument("--mask_frames", choices=["keyframes", "all"], default=None,
+                   help="SAM3 on the keyframes only or on every frame (default: config mask_frames)")
     a, cfg = parse(p)
+    import json
+    import time
+    timing, t_all = {}, time.perf_counter()
+
+    def lap(name, t0):
+        timing[name] = round(time.perf_counter() - t0, 2)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     emb = load_embodiment(a.embodiment)
@@ -141,24 +180,31 @@ def main():
         if v not in emb.views:
             p.error(f"view {v!r} is not a camera of {a.embodiment}: {emb.views}")
 
+    t0 = time.perf_counter()
     T = prepare_videos(views, out, float(cfg.fps))
+    lap("videos", t0)
+    t0 = time.perf_counter()
     if a.hands:
         shutil.copyfile(a.hands, out / "hands.npz")
     else:
         if not a.hawor_root:
             p.error("--hawor_root is required unless --hands is given")
         reconstruct_hands(emb, views, out, a, stage_config(cfg, a.config, "hand_recon"))
+    lap("hand_recon", t0)
     hands = match_fps(out / "hands.npz", float(cfg.fps))
     order = [str(v) for v in hands["views"]]
     if hands["valid"].shape[1] < T:
         T = hands["valid"].shape[1]
         cut_videos(views, out, T)
 
+    t0 = time.perf_counter()
     kcfg = stage_config(cfg, a.config, "keyframes")
     i0 = int(kcfg.get("view_index", 0))
     keys = select_keyframes(hands["joints3d"][i0, :T, :, 0], hands["valid"][i0, :T],
                             hands["conf"][i0, :T], float(cfg.fps), kcfg)
     save_json(out / "keyframes.json", keys)
+    lap("keyframes", t0)
+    t0 = time.perf_counter()
 
     for v in views:
         i = order.index(v)
@@ -169,9 +215,18 @@ def main():
         save_hand_state(out / f"hand_state_{v}.npz",
                         *hand_state_arrays(hands["joints3d"][i, :T], hands["valid"][i, :T].astype(bool)))
 
+    lap("skeleton_and_hand_state", t0)
+
     if not a.skip_masks:
-        make_masks(views, out, stage_config(cfg, a.config, "masks"), a.object_prompt)
+        t0 = time.perf_counter()
+        mode = a.mask_frames or cfg.get("mask_frames", "keyframes")
+        frames = None if mode == "all" else sorted({int(i) for i in keys["indices"]} | {0})
+        make_masks(views, out, stage_config(cfg, a.config, "masks"), a.object_prompt, frames)
+        lap(f"masks_{mode}", t0)
     save_meta(out, cfg.fps, list(views), T, a.caption, emb.name)
+    timing["total"] = round(time.perf_counter() - t_all, 2)
+    (out / "timing_preprocess.json").write_text(json.dumps(timing, indent=1))
+    print(f"timing {json.dumps(timing)}")
     print(f"{out}: T={T} views={list(views)} keyframes={keys['indices']}")
 
 

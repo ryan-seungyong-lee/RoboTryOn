@@ -1,0 +1,42 @@
+# Video + action model (Cosmos 3 Nano Generator, LoRA). See scripts/infer_va.py.
+
+base: nvidia/Cosmos3-Nano     # Cosmos 3 Nano (diffusers layout); null = the base named in the checkpoint
+checkpoint: null              # VA checkpoint dir: lora.safetensors, new_params.safetensors,
+                              # action_stats.json, train_config.yaml
+episode: null                 # preprocessed human episode directory
+keyframes_dir: null           # scripts/infer_keyframes.py output for that episode
+robot: null                   # robot YAML: actions are written in its joint order (null: model order)
+output_dir: runs/va
+domain: null                  # model embodiment (null: the episode's meta.json embodiment)
+caption: null                 # null: the episode caption
+text_kv_dir: null             # Reasoner text K/V cache (null: <output_dir>/text_kv)
+
+chunk: 145                    # max frames per chunk (8k + 1); chunks start and end on keyframes
+max_keyframes: 4              # keyframes per chunk, boundary keyframes included (training saw 1-4)
+steps: 30
+guidance: 1.0                 # > 1: CFG against the empty prompt
+seed: 0
+state: posture                # state-conditioned checkpoints only: posture (head / torso) | none
+
+smoothing:                    # Savitzky-Golay on the generated actions (always applied)
+  window: 11
+  order: 2
+state_delay: 4                # states.npy: q_t = a_{t - d}
+
+fixed_joints:                 # robot joints the model does not predict (constant in its training data)
+  openarm_rh56f1:
+    openarm_head_pitch: 0.8808
+    openarm_head_yaw: 0.0009
+  rby1_wujihand2:
+    wheel_fr: 0.0
+    wheel_fl: 0.0
+    wheel_rr: 0.0
+    wheel_rl: 0.0
+    torso_0: 0.0
+    torso_1: 0.524
+    torso_2: -1.047
+    torso_3: 0.524
+    torso_4: 0.0
+    torso_5: 0.0
+    head_0: 0.0
+    head_1: 0.87

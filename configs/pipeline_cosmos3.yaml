@@ -1,0 +1,55 @@
+# End-to-end RoboTryOn inference with the Cosmos 3 video + action model:
+# human video -> robot keyframes (image model) -> robot video + actions (one model).
+#   python scripts/run_pipeline.py --config configs/pipeline_cosmos3.yaml \
+#       input.videos.left=human_left.mp4 input.videos.right=human_right.mp4 \
+#       input.caption="put the ball in the box" embodiment=configs/embodiments/my_robot.yaml \
+#       reference.left=robot_left.png reference.right=robot_right.png \
+#       checkpoints.image=<image ckpt> checkpoints.va=<va ckpt> output_dir=runs/demo0
+#
+# The robot YAML's `name` must be an embodiment the VA checkpoint was trained on
+# (openarm_rh56f1, rby1_wujihand2). Each stage runs as its own process with the python under
+# `python`; `overrides` lists extra key=value overrides for that stage.
+
+output_dir: runs/demo
+embodiment: null              # target robot YAML
+
+input:
+  videos: {}                  # {view: human video mp4}; view names as in the embodiment cameras
+  caption: ""                 # task instruction
+  hands: null                 # existing hands.npz (skips HaWoR)
+  object_prompts: []          # SAM3 text prompts for the manipulated objects (optional)
+
+reference: {}                 # {view: robot-only reference image}; selects the embodiment
+
+checkpoints:
+  image_base: black-forest-labs/FLUX.2-klein-base-9B
+  image: null                 # image model checkpoint (FFT or LoRA)
+  va: null                    # video + action model checkpoint (Cosmos 3 LoRA)
+
+python:                       # interpreter per stage
+  preprocess: python
+  hawor: python
+  image: python
+  va: python
+
+hawor_root: null              # HaWoR checkout (needed unless input.hands is given)
+stages: [preprocess, keyframes, va]   # run a subset to resume
+
+# options
+mask_frames: keyframes        # SAM3 masks on the keyframes only | all (every frame)
+keyframe_reference: autoregressive   # autoregressive: keyframe t conditioned on keyframe t-1
+                                     # robot: every keyframe conditioned on the robot reference image
+wrist_correction: false       # re-solve the arm joints so the wrists follow the reconstructed human wrists
+wrist_strength: default       # default | strong (no excursion rejection, damping 0.05; moving cameras)
+
+configs:
+  preprocess: configs/preprocess/prepare.yaml
+  image: configs/image/infer.yaml
+  va: configs/va/infer.yaml
+  idm: configs/idm/label.yaml   # wrist correction parameters
+
+overrides:
+  preprocess: []
+  image: []
+  va: []
+  idm: []

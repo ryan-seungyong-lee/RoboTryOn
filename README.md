@@ -139,6 +139,44 @@ Useful options:
 | `two_stage.mode` (video) | `same_res` \| `upsample` | both stages at 1024x576, or 512x288 followed by the latent upsampler |
 | `input.stereo` (video) | `true` \| `false` | generate both views in one sequence |
 
+### Cosmos 3 video + action model
+
+`configs/pipeline_cosmos3.yaml` replaces the video model and the IDM with one model that generates
+the robot video and the joint actions together: a LoRA on the
+[Cosmos 3 Nano](https://huggingface.co/nvidia/Cosmos3-Nano) Generator, conditioned on the robot
+keyframes, the skeleton flow and the instruction (`src/robotryon/wm`, `scripts/infer_va.py`).
+
+```bash
+python scripts/run_pipeline.py --config configs/pipeline_cosmos3.yaml \
+    embodiment=path/to/my_embodiment.yaml \
+    input.videos.left=human_left.mp4 input.videos.right=human_right.mp4 \
+    input.caption="put the ball in the box" \
+    reference.left=ref_left.png reference.right=ref_right.png \
+    checkpoints.image=ckpt/image checkpoints.va=ckpt/va \
+    hawor_root=third_party/HaWoR output_dir=runs/demo
+```
+
+The embodiment's `name` must be one the VA checkpoint was trained on (`openarm_rh56f1`,
+`rby1_wujihand2`). The VA stage needs `diffusers>=0.40` with Cosmos 3 support and `peft`.
+Output in `runs/demo/va/`: `video_<view>.mp4` (20 fps, 512x288 per view), `actions/actions.npy`
+(T x J in the embodiment's joint order, Savitzky-Golay smoothed; `actions_raw.npy` before
+smoothing), `actions/states.npy`, `compare.mp4` (human | skeleton condition | generated). Every
+run writes `runs/demo/timing.json` (seconds per stage and per step).
+
+| Option | Values | Description |
+|---|---|---|
+| `mask_frames` | `keyframes` \| `all` | SAM3 human / object masks on the keyframes only (the only frames the image model reads) or tracked over the whole video |
+| `input.object_prompts` | list (default empty) | SAM3 object masks; leave empty to skip them |
+| `keyframe_reference` | `autoregressive` \| `robot` | condition keyframe t on keyframe t-1 (paper), or every keyframe on the robot reference image (independent keyframes) |
+| `wrist_correction` | `false` \| `true` | re-solve the arm joints so the robot wrists follow the reconstructed human wrists (`scripts/correct_wrists.py`; uncorrected actions kept in `actions_idm.npy`) |
+| `wrist_strength` | `default` \| `strong` | `strong` keeps every frame (no excursion rejection) and lowers the damping toward the IDM joints from 0.5 to 0.05, so the wrists follow the human wrists closely; use it for moving (head-mounted) cameras. On two Mecka clips the mean 2D wrist error drops from 100–140 px (`default`) to 8–13 px |
+| `overrides.va` | e.g. `[steps=30, guidance=1.0, chunk=145]` | VA sampler settings (`configs/va/infer.yaml`) |
+
+Long clips are cut into chunks of at most 145 frames (7.25 s) that start and end on keyframes, up
+to four keyframes per chunk; each chunk interpolates between its keyframes. The prompt's text K/V
+are computed once per (caption, chunk length) with the Cosmos 3 Reasoner and cached
+(`text_kv_dir`); the Reasoner is freed before the Generator is loaded.
+
 ## Training
 
 The three models are trained on teleoperated episodes of the embodiments only.

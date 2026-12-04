@@ -9,6 +9,8 @@ reference: {}                # {view: robot-only reference image}; a single path
 output_dir: runs/keyframes
 
 views: auto                  # auto (joint stereo when the episode has two views) | stereo | mono
+reference_mode: autoregressive   # autoregressive: keyframe t is conditioned on keyframe t-1 (paper)
+                                 # robot: every keyframe uses the robot-only reference image
 ref_skeleton: false          # false: reuse the previous keyframe's latent as reference tokens
                              # true: decode it, paint the current skeleton, re-encode
 steps: 30

@@ -3,6 +3,7 @@
 # on its own with the same values; override them as e.g. keyframes.max_gap=120.
 fps: 20                     # human clips are resampled to this frame rate (robot data keeps its own)
 retarget: true              # human skeleton = human hand retargeted to the robot hand
+mask_frames: keyframes      # SAM3 on the keyframes only (what the image model reads) | all frames
 stages:
   hand_recon: hand_recon.yaml
   keyframes: keyframes.yaml
