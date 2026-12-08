@@ -184,7 +184,9 @@ class Cosmos3WorldModel(nn.Module):
                     if k.startswith(SKIP_ALWAYS) or (is_reasoner_key(k) and not with_reasoner):
                         continue
                     if k in want:
-                        state[k] = fh.get_tensor(k).to(device=device, dtype=dtype)
+                        # kept on CPU: to_empty() below allocates the model on `device`, and
+                        # load_state_dict copies into it, so the GPU holds the weights only once
+                        state[k] = fh.get_tensor(k).to(dtype=dtype)
         fresh = {"action_proj_in", "action_proj_out", "control_embed", "rotary_emb",
                  "state_proj_in", "state_proj_out", "state_embed"}
         missing = [k for k in want if k not in state and k.split(".")[0] not in fresh]
